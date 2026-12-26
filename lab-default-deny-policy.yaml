@@ -1,0 +1,18 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-trusted-web
+  namespace: lab-default-deny
+spec:
+  description: Allow only trusted clients to reach the web service.
+  endpointSelector:
+    matchLabels:
+      app: web
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            role: trusted
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP

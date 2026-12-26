@@ -1,0 +1,312 @@
+MODULE 3.21: eBPF AND CILIUM, THE OTHER SIDEcarless DESIGN
+
+New to a term here, like VirtualService or waypoint? The glossary in the
+course explains Istio resources and terms.
+
+Before this module: modules 3.1 and 3.9, for the comparison.
+
+You need OrbStack running, Homebrew, and the commands docker, kubectl, k3d,
+cilium, and hubble. The companion script installs missing Homebrew tools,
+creates a separate Cilium-ready cluster, deploys the demo, and runs tests.
+
+IMPORTANT: Cilium replaces the cluster CNI. Do not install it into the
+existing OrbStack Kubernetes cluster or the existing k8s-lab cluster. The
+script creates a separate cilium-lab cluster and does not change the default
+kubeconfig context.
+
+Time: 45-90 minutes, including the optional follow-on labs.
+
+This module keeps the comparison with Istio ambient, then makes Cilium
+tangible with a real network-policy exercise: allow one caller, block
+another, narrow the allowed caller to one HTTP method and path, and inspect
+both decisions in Hubble.
+
+WHAT eBPF IS
+
+Changing how the Linux kernel behaves normally means writing a kernel module
+or rebooting into a new kernel. eBPF lets you add small pieces of your own
+code to the running kernel.
+
+Before an eBPF program runs, the kernel verifier checks that it always
+finishes and touches only memory it has permission to touch. If it passes,
+the kernel compiles it to machine code. You attach the program to a hook,
+such as a network interface receiving a packet or a program opening a
+socket.
+
+Networking hooks:
+
+  XDP             Very early packet processing; fast drops and load balancing.
+  tc              Per-pod policy, routing and NAT at an interface.
+  Socket hooks    Service-IP rewriting before a packet exists.
+
+Programs use BPF maps, kernel key-value tables that user-space agents can
+also read and write. The Cilium agent updates the maps; eBPF programs read
+them while handling packets.
+
+KERNEL SPACE AND USER SPACE
+
+Kernel space holds network interfaces, routes and packet filters. User space
+holds ordinary programs such as applications, Envoy and ztunnel. A
+user-space proxy receives data from the kernel, makes a decision, then sends
+data back through the kernel. eBPF can make L3/L4 decisions in the kernel on
+the packet itself.
+
+The trade-off is capability. The eBPF verifier limits program size and
+execution. A user-space proxy can parse HTTP, hold TLS sessions and maintain
+larger tables. Cilium therefore uses eBPF for much of the network datapath
+and Envoy for L7 policy.
+
+WHAT CILIUM DOES
+
+Cilium is a Kubernetes Container Network Interface (CNI): it gives pods IP
+addresses and connects them. It can also take over service load balancing,
+enforce network policy and provide flow visibility.
+
+  eBPF programs     Packet routing, service load balancing and L3/L4 policy.
+  cilium-agent      Programs BPF maps and coordinates with Kubernetes.
+  Envoy             Handles flows that need L7 inspection.
+  Hubble            Exposes network flow events.
+
+  Job                     Without Cilium                 With Cilium
+  Pod networking          flannel in this lab            Cilium CNI and eBPF
+  Service load balancing  kube-proxy rules               eBPF service maps
+  L3/L4 policy            NetworkPolicy via the CNI      NetworkPolicy and CNP
+  L7 HTTP policy          Not in plain NetworkPolicy     Envoy selected by CNP
+  Flow visibility         No built-in flow view          Hubble CLI and UI
+
+WHY THE QUOTE IS ONLY PARTLY RIGHT
+
+You may read claims that eBPF tools dominate new deployments by handling
+networking, security and observability directly in the kernel without
+sidecars. Part of that is true:
+
+  "Directly in the kernel." True for much of L3/L4 processing, not HTTP
+  parsing. Cilium sends flows with L7 rules through Envoy.
+
+  "Without sidecars." True, but Istio ambient is also sidecarless. Ambient
+  uses ztunnel for L4 and a waypoint Envoy for L7 where configured.
+
+  "Dominate new deployments." Too broad without a specific source. Cilium is
+  widely used, but cloud offerings choose different CNIs and defaults.
+
+Cilium and Istio ambient can complement each other: Cilium can provide the
+CNI, service load balancing and network policy while Istio provides mesh
+identity, mTLS and traffic management. This lab keeps them separate so each
+layer is easier to learn and troubleshoot.
+
+HANDS-ON LAB: RESTRICT ACCESS TO A SERVICE
+
+The upstream Cilium Star Wars demo has three workloads:
+
+  Death Star   An HTTP service.
+  TIE fighter  A caller labeled as part of the Empire.
+  X-wing       A caller labeled as part of the Alliance.
+
+The exercise changes the result in three stages: no policy, L3/L4 identity
+policy, and HTTP-aware L7 policy.
+
+1. Provision a separate Cilium cluster
+
+Keep OrbStack's built-in Kubernetes and the existing k8s-lab cluster
+untouched. OrbStack's built-in cluster uses Flannel by default; replacing
+its CNI is not the supported learning path. The companion script creates a
+separate single-node k3d cluster with Flannel and K3s network policy
+disabled before installing Cilium.
+
+From the folder containing this article and provision-cilium-lab.sh:
+
+  bash ./provision-cilium-lab.sh
+
+The script pins K3s v1.35.5-k3s1 and Cilium 1.20.6, installs Cilium,
+enables Hubble Relay and UI, deploys the demo, and runs the policy tests. It
+does not delete a cluster or change the default kubeconfig context. It stops
+if a cluster named cilium-lab already exists.
+
+After provisioning, deploy and verify the follow-on labs:
+
+  bash ./deploy-additional-labs.sh
+
+This second script requires the cluster above and leaves lab workloads and
+policies running for inspection.
+
+For later commands, select the lab's separate kubeconfig:
+
+  export KUBECONFIG="$(k3d kubeconfig write cilium-lab)"
+  kubectl config current-context
+  kubectl get nodes -o wide
+  cilium status --wait
+
+The current context should be k3d-cilium-lab. Without this export, kubectl
+may still target the orbstack context. The lab intentionally has a separate
+kubeconfig.
+
+2. Observe the baseline
+
+Before policy, both callers can request a landing:
+
+  kubectl exec tiefighter -- curl -sS --max-time 5 -X POST \
+    http://deathstar.default.svc.cluster.local/v1/request-landing
+
+  kubectl exec xwing -- curl -sS --max-time 5 -X POST \
+    http://deathstar.default.svc.cluster.local/v1/request-landing
+
+Both responses should say "Ship landed". This is a cluster-internal URL;
+run the requests from the demo pods rather than a browser on the Mac.
+
+3. Apply L3/L4 identity policy
+
+  kubectl apply -f \
+    https://raw.githubusercontent.com/cilium/cilium/1.20.6/examples/minikube/sw_l3_l4_policy.yaml
+
+The policy allows ingress to Death Star only from endpoints labeled
+org=empire. The TIE fighter should still land:
+
+  kubectl exec tiefighter -- curl -sS --max-time 5 -X POST \
+    http://deathstar.default.svc.cluster.local/v1/request-landing
+
+The X-wing's TCP connection should be dropped. Use a timeout:
+
+  kubectl exec xwing -- curl -sS --connect-timeout 2 --max-time 5 -X POST \
+    http://deathstar.default.svc.cluster.local/v1/request-landing
+
+Expected curl exit code: 28 (timeout). Inspect the drop:
+
+  hubble observe -P --last 30 --verdict DROPPED --namespace default
+
+Look for INGRESS DENIED or Policy denied DROPPED to a Death Star pod.
+
+4. Narrow access with HTTP-aware L7 policy
+
+  kubectl apply -f \
+    https://raw.githubusercontent.com/cilium/cilium/1.20.6/examples/minikube/sw_l3_l4_l7_policy.yaml
+
+The landing POST still succeeds:
+
+  kubectl exec tiefighter -- curl -sS --max-time 5 -X POST \
+    http://deathstar.default.svc.cluster.local/v1/request-landing
+
+The maintenance PUT is denied by the HTTP policy:
+
+  kubectl exec tiefighter -- curl -sS --max-time 5 -X PUT \
+    http://deathstar.default.svc.cluster.local/v1/exhaust-port
+
+Expected response: "Access denied". The X-wing remains blocked by the
+L3/L4 identity rule. View the HTTP events:
+
+  hubble observe -P --last 50 --type l7 --namespace default
+
+Expected: landing POST forwarded with HTTP 200; exhaust-port PUT dropped
+with HTTP 403. Envoy handles the HTTP inspection; eBPF does not parse HTTP.
+
+5. Open the graphical Hubble UI
+
+The UI is deployed by the lab script. In a terminal with the lab kubeconfig:
+
+  export KUBECONFIG="$(k3d kubeconfig write cilium-lab)"
+  cilium hubble ui --open-browser=false
+
+Leave the command running and open:
+
+  http://localhost:12000
+
+The UI is a flow map and explorer, not an application page for Death Star.
+
+PROVE WHAT IS RUNNING
+
+  kubectl get pods -A
+  kubectl get ciliumnetworkpolicy -A
+  kubectl describe ciliumnetworkpolicy rule1 -n default
+  cilium status --wait
+  hubble status -P
+  kubectl -n kube-system exec ds/cilium -- cilium-dbg endpoint list
+
+rule1 should be valid. Cilium and Hubble Relay should report healthy.
+
+FOLLOW-ON LABS: DEPLOYED AND VERIFIED
+
+Run bash ./deploy-additional-labs.sh after the base provisioning script.
+The script verifies each lab and leaves all workloads running.
+
+1. Least-privilege ingress
+   In lab-default-deny, trusted-client returned HTTP 200; untrusted-client
+   timed out (curl exit 28). The Cilium policy is Valid, and Hubble showed
+   the denied ingress.
+
+2. Kubernetes NetworkPolicy versus Cilium L7 policy
+   With standard NetworkPolicy, trusted access returned HTTP 200 and
+   untrusted access timed out. After replacing it with a Cilium L7 policy,
+   trusted GET / returned HTTP 200, trusted GET /private returned HTTP 403,
+   and the untrusted client remained blocked. Standard NetworkPolicy covers
+   L3/L4; Cilium's HTTP method/path rule uses Envoy.
+
+3. DNS-aware FQDN egress
+   In lab-fqdn, example.com returned HTTP 200; example.org was denied by
+   the DNS policy (curl exit 28). Hubble showed the allowed DNS query and
+   answer, HTTP egress, and the blocked example.org DNS request. The
+   port-53 rule includes a DNS L7 match for example.com so Cilium's DNS
+   proxy can learn the answer for toFQDNs. The client uses ndots:1 to avoid
+   Kubernetes search-domain expansion for this exact-name exercise.
+
+   hubble observe -P --last 50 --namespace lab-fqdn
+
+4. eBPF Service load balancing
+   Death Star scaled from two replicas to three. Its ClusterIP remained
+   10.43.176.233; EndpointSlices and the Cilium Service/BPF maps showed
+   three backends: 10.42.0.95, 10.42.0.180, and 10.42.0.236. Repeated
+   landing POSTs returned HTTP 200.
+
+   kubectl -n kube-system exec ds/cilium -- cilium-dbg service list
+   kubectl -n kube-system exec ds/cilium -- cilium-dbg bpf lb list
+   hubble observe -P --last 50 --namespace default
+
+5. Hubble flow investigation
+   Verified flows include the X-wing's L3/L4 denial, the TIE fighter's
+   HTTP 403, the example.com DNS answer and egress, and the denied
+   example.org DNS request.
+
+   hubble observe -P --last 50 --verdict DROPPED --namespace default
+   hubble observe -P --last 50 --type l7 --namespace lab-netpol
+   hubble observe -P --last 50 --namespace lab-fqdn
+
+The Hubble UI is at http://localhost:12000 while its port-forward is
+running. The six exercises, including the original Star Wars identity and
+HTTP policy tests, are deployed and verified.
+
+EXISTING LAB VERSUS CILIUM LAB
+
+The original lab's flannel, Istio ambient, Kiali, Prometheus and application
+workloads remain in their existing cluster. The Cilium exercise runs
+separately because replacing a CNI affects all pod networking. Use the lab
+kubeconfig export above for Cilium; unset KUBECONFIG to return to your normal
+kubeconfig.
+
+The OrbStack Linux kernel in this setup is 7.2.12-orbstack on arm64, above
+Cilium's minimum. The practical constraint is cluster setup, not the macOS
+host kernel.
+
+CLEAN UP
+
+The provision script intentionally does not delete anything. To remove
+only this disposable lab:
+
+  k3d cluster delete cilium-lab
+
+Do not substitute k8s-lab or another cluster name unless you intend to
+delete that cluster.
+
+FURTHER READING
+
+Cilium introduction:
+https://docs.cilium.io/en/stable/overview/intro/
+
+Cilium installation on K3s:
+https://docs.cilium.io/en/stable/installation/k3s/
+
+Upstream Star Wars demo:
+https://github.com/cilium/cilium/tree/main/examples/minikube
+
+Hubble setup:
+https://docs.cilium.io/en/stable/observability/hubble/setup/
+
+Istio ambient platform prerequisites:
+https://istio.io/latest/docs/ambient/install/platform-prerequisites/

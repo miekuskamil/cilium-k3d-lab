@@ -1,0 +1,26 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-example-com-egress
+  namespace: lab-fqdn
+spec:
+  description: Allow DNS through kube-dns and HTTP egress to example.com only.
+  endpointSelector:
+    matchLabels:
+      app: fqdn-client
+  egress:
+    - toCIDRSet:
+        - cidr: 10.43.0.10/32
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchName: example.com
+    - toFQDNs:
+        - matchName: example.com
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP

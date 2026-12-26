@@ -1,0 +1,153 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-default-deny
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-netpol
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-fqdn
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: lab-default-deny
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: lab-default-deny
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: trusted-client
+  namespace: lab-default-deny
+  labels:
+    role: trusted
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["/bin/sh", "-c", "sleep 36000"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: untrusted-client
+  namespace: lab-default-deny
+  labels:
+    role: untrusted
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["/bin/sh", "-c", "sleep 36000"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: lab-netpol
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: lab-netpol
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: trusted-client
+  namespace: lab-netpol
+  labels:
+    role: trusted
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["/bin/sh", "-c", "sleep 36000"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: untrusted-client
+  namespace: lab-netpol
+  labels:
+    role: untrusted
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["/bin/sh", "-c", "sleep 36000"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fqdn-client
+  namespace: lab-fqdn
+  labels:
+    app: fqdn-client
+spec:
+  dnsConfig:
+    options:
+      - name: ndots
+        value: "1"
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["/bin/sh", "-c", "sleep 36000"]
